@@ -1,0 +1,289 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/bgremover/pro app/src/main/res/xml
+
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          E
+
+          cat > build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          E
+
+          echo 'android.useAndroidX=true' > gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2g' >> gradle.properties
+
+          cat > app/build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.bgremover.pro"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.bgremover.pro"
+                  minSdk = 29
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
+          }
+          E
+
+          cat > app/src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="BG REMOVER PRO" android:supportsRtl="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="subject_segment"/>
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <provider android:name="androidx.core.content.FileProvider"
+                  android:authorities="com.bgremover.pro.files"
+                  android:exported="false" android:grantUriPermissions="true">
+                <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
+              </provider>
+            </application>
+          </manifest>
+          E
+
+          echo '<paths><cache-path name="c" path="."/></paths>' > app/src/main/res/xml/paths.xml
+
+          cat > app/src/main/java/com/bgremover/pro/MainActivity.kt <<'E'
+          package com.bgremover.pro
+
+          import android.content.*
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.ImageDecoder
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.*
+          import androidx.activity.result.PickVisualMediaRequest
+          import androidx.activity.result.contract.ActivityResultContracts.*
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.ui.*
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.*
+          import androidx.core.content.FileProvider
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.segmentation.subject.*
+          import java.io.File
+          import java.util.Locale
+          import kotlinx.coroutines.*
+
+          fun t(ar: String, en: String) = if (Locale.getDefault().language == "ar") ar else en
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  setContent {
+                      MaterialTheme(darkColorScheme(primary = Color(0xFF8B5CF6), onPrimary = Color.White,
+                          background = Color(0xFF0B0D12))) {
+                          Surface(Modifier.fillMaxSize()) { App() }
+                      }
+                  }
+              }
+          }
+
+          fun load(c: Context, u: Uri): Bitmap =
+              ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.contentResolver, u)) { d, i, _ ->
+                  d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                  val k = minOf(1f, 2048f / maxOf(i.size.width, i.size.height))
+                  d.setTargetSize(maxOf(1, (i.size.width * k).toInt()), maxOf(1, (i.size.height * k).toInt()))
+              }
+
+          fun compose(fg: Bitmap, colors: List<Long>, photo: Bitmap?): Bitmap {
+              if (colors.isEmpty() && photo == null) return fg
+              val out = Bitmap.createBitmap(fg.width, fg.height, Bitmap.Config.ARGB_8888)
+              val canvas = Canvas(out)
+              if (photo != null) {
+                  val k = maxOf(fg.width.toFloat() / photo.width, fg.height.toFloat() / photo.height)
+                  val w = photo.width * k
+                  val h = photo.height * k
+                  canvas.drawBitmap(photo, null, RectF((fg.width - w) / 2, (fg.height - h) / 2,
+                      (fg.width + w) / 2, (fg.height + h) / 2), Paint(Paint.FILTER_BITMAP_FLAG))
+              } else if (colors.size == 1) canvas.drawColor(colors[0].toInt())
+              else canvas.drawPaint(Paint().apply {
+                  shader = LinearGradient(0f, 0f, fg.width.toFloat(), fg.height.toFloat(),
+                      colors[0].toInt(), colors[1].toInt(), Shader.TileMode.CLAMP)
+              })
+              canvas.drawBitmap(fg, 0f, 0f, null)
+              return out
+          }
+
+          fun save(c: Context, b: Bitmap, jpg: Boolean): Uri {
+              val values = ContentValues().apply {
+                  put(MediaStore.Images.Media.DISPLAY_NAME,
+                      "bg_" + System.currentTimeMillis() + if (jpg) ".jpg" else ".png")
+                  put(MediaStore.Images.Media.MIME_TYPE, if (jpg) "image/jpeg" else "image/png")
+                  put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BGRemoverPro")
+              }
+              val uri = c.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+              c.contentResolver.openOutputStream(uri)!!.use {
+                  check(b.compress(if (jpg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG, 95, it))
+              }
+              return uri
+          }
+
+          @Composable
+          fun App() {
+              val context = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var original by remember { mutableStateOf<Bitmap?>(null) }
+              var cut by remember { mutableStateOf<Bitmap?>(null) }
+              var colors by remember { mutableStateOf(listOf<Long>()) }
+              var photo by remember { mutableStateOf<Bitmap?>(null) }
+              var busy by remember { mutableStateOf(false) }
+              var message by remember { mutableStateOf("") }
+              var before by remember { mutableStateOf(false) }
+              var camera by rememberSaveable { mutableStateOf("") }
+              val output = remember(cut, colors, photo) { cut?.let { compose(it, colors, photo) } }
+
+              fun open(u: Uri) {
+                  try {
+                      original = load(context, u); cut = null; colors = listOf(); photo = null; message = ""
+                  } catch (e: Exception) { message = t("تعذر فتح الصورة", "Cannot open image") }
+              }
+              val gallery = rememberLauncherForActivityResult(PickVisualMedia()) { it?.let { u -> open(u) } }
+              val take = rememberLauncherForActivityResult(TakePicture()) { ok -> if (ok) open(Uri.parse(camera)) }
+              val backdrop = rememberLauncherForActivityResult(PickVisualMedia()) {
+                  it?.let { u ->
+                      try { photo = load(context, u); colors = listOf() }
+                      catch (e: Exception) { message = t("تعذر فتح الصورة", "Cannot open image") }
+                  }
+              }
+              val images = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
+
+              fun remove() {
+                  val source = original ?: return
+                  busy = true; message = ""
+                  SubjectSegmentation.getClient(
+                      SubjectSegmenterOptions.Builder().enableForegroundBitmap().build())
+                      .process(InputImage.fromBitmap(source, 0))
+                      .addOnSuccessListener { if (original === source) cut = it.foregroundBitmap; busy = false }
+                      .addOnFailureListener {
+                          busy = false
+                          message = t("فشلت الإزالة. شغّل الإنترنت لتنزيل النموذج وحاول ثانية",
+                              "Failed. Connect to download the model, then retry")
+                      }
+              }
+              fun export(jpg: Boolean, share: Boolean) {
+                  val bitmap = output ?: return
+                  busy = true
+                  scope.launch {
+                      try {
+                          val uri = withContext(Dispatchers.IO) { save(context, bitmap, jpg) }
+                          message = t("تم الحفظ", "Saved")
+                          if (share) context.startActivity(Intent.createChooser(
+                              Intent(Intent.ACTION_SEND).setType("image/png")
+                                  .putExtra(Intent.EXTRA_STREAM, uri)
+                                  .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null))
+                      } catch (e: Exception) { message = t("فشل الحفظ", "Save failed") }
+                      busy = false
+                  }
+              }
+
+              val full = Modifier.fillMaxWidth()
+              Column(Modifier.safeDrawingPadding().padding(16.dp), Arrangement.spacedBy(8.dp)) {
+                  Text("BG REMOVER PRO", style = MaterialTheme.typography.headlineMedium)
+                  Box(Modifier.weight(1f).then(full).clip(RoundedCornerShape(20.dp))
+                      .background(Color(0xFF191D29)), Alignment.Center) {
+                      val shown = if (before) original else output ?: original
+                      shown?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) }
+                      if (busy) CircularProgressIndicator()
+                  }
+                  Text(message)
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Button({ gallery.launch(images) }, enabled = !busy) { Text(t("المعرض", "Gallery")) }
+                      Button({
+                          val file = File(context.cacheDir, "camera.jpg")
+                          val uri = FileProvider.getUriForFile(context, "com.bgremover.pro.files", file)
+                          camera = uri.toString()
+                          take.launch(uri)
+                      }, enabled = !busy) { Text(t("الكاميرا", "Camera")) }
+                  }
+                  if (original != null && cut == null)
+                      Button({ remove() }, full, enabled = !busy) { Text(t("إزالة الخلفية", "Remove background")) }
+                  if (cut != null) {
+                      Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                          listOf(listOf(), listOf(0xFFFFFFFF), listOf(0xFF000000), listOf(0xFF8B5CF6),
+                              listOf(0xFF8B5CF6, 0xFF0EA5E9)).forEachIndexed { n, c ->
+                              OutlinedButton({ colors = c; photo = null }) {
+                                  Text(listOf(t("شفاف", "Clear"), t("أبيض", "White"), t("أسود", "Black"),
+                                      t("بنفسجي", "Purple"), t("متدرج", "Gradient"))[n])
+                              }
+                          }
+                          OutlinedButton({ backdrop.launch(images) }) { Text(t("من الهاتف", "From phone")) }
+                      }
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Switch(before, { before = it })
+                          Text(t(" قبل", " Before"))
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Button({ export(false, false) }, enabled = !busy) { Text("PNG") }
+                          if (colors.isNotEmpty() || photo != null)
+                              Button({ export(true, false) }, enabled = !busy) { Text("JPG") }
+                          Button({ export(false, true) }, enabled = !busy) { Text(t("مشاركة", "Share")) }
+                      }
+                  }
+              }
+          }
+          E
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BGRemoverPro-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
