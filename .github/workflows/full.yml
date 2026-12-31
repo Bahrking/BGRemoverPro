@@ -1,0 +1,28 @@
+name: Full APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble the app
+        run: |
+          D=app/src/main/java/com/bgremover/pro
+          test -f $D/Manual.kt || { echo "Manual.kt is missing"; exit 1; }
+          python3 -c "import yaml; s=yaml.safe_load(open('.github/workflows/build.yml'))['jobs']['build']['steps']; print(next(x['run'] for x in s if x.get('name')=='Create project'))" > create.sh
+          bash -e create.sh
+          grep -q 'ManualButton' $D/MainActivity.kt || sed -i '/RefinePanel(original!!, cut!!) { fine = it }/a ManualButton(original!!, cut!!, fine) { fine = it }' $D/MainActivity.kt
+          grep -q 'draw.clipToBounds' $D/Manual.kt || sed -i '/^package /a import androidx.compose.ui.draw.clipToBounds' $D/Manual.kt
+          grep -q 'ManualButton' $D/MainActivity.kt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BGRemoverPro-full-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
